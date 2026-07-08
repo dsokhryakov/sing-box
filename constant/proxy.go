@@ -36,6 +36,7 @@ const (
 const (
 	TypeSelector = "selector"
 	TypeURLTest  = "urltest"
+	TypeRoundRobin = "round-robin"
 )
 
 func ProxyDisplayName(proxyType string) string {
@@ -92,6 +93,8 @@ func ProxyDisplayName(proxyType string) string {
 		return "Selector"
 	case TypeURLTest:
 		return "URLTest"
+	case TypeRoundRobin:
+		return "RoundRobinSelector"
 	default:
 		return "Unknown"
 	}
