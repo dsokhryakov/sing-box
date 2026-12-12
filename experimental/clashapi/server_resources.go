@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -24,9 +23,9 @@ func (s *Server) checkAndDownloadExternalUI() {
 	if s.externalUI == "" {
 		return
 	}
-	entries, err := os.ReadDir(s.externalUI)
+	entries, err := filemanager.ReadDir(s.ctx, s.externalUI)
 	if err != nil {
-		os.MkdirAll(s.externalUI, 0o755)
+		filemanager.MkdirAll(s.ctx, s.externalUI, 0o755)
 	}
 	if len(entries) == 0 {
 		err = s.downloadExternalUI()
@@ -79,7 +78,7 @@ func (s *Server) downloadExternalUI() error {
 	}
 	err = s.downloadZIP(response.Body, s.externalUI)
 	if err != nil {
-		removeAllInDirectory(s.externalUI)
+		removeAllInDirectory(s.ctx, s.externalUI)
 	}
 	return err
 }
@@ -89,7 +88,7 @@ func (s *Server) downloadZIP(body io.Reader, output string) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tempFile.Name())
+	defer filemanager.Remove(s.ctx, tempFile.Name())
 	_, err = io.Copy(tempFile, body)
 	tempFile.Close()
 	if err != nil {
@@ -109,15 +108,15 @@ func (s *Server) downloadZIP(body io.Reader, output string) error {
 		if trimDir {
 			pathElements = pathElements[1:]
 		}
-		saveDirectory := output
-		if len(pathElements) > 1 {
-			saveDirectory = filepath.Join(saveDirectory, filepath.Join(pathElements[:len(pathElements)-1]...))
+		relativePath := filepath.Join(pathElements...)
+		if !filepath.IsLocal(relativePath) {
+			return E.New("invalid external UI archive entry: ", file.Name)
 		}
-		err = os.MkdirAll(saveDirectory, 0o755)
+		savePath := filepath.Join(output, relativePath)
+		err = filemanager.MkdirAll(s.ctx, filepath.Dir(savePath), 0o755)
 		if err != nil {
 			return err
 		}
-		savePath := filepath.Join(saveDirectory, pathElements[len(pathElements)-1])
 		err = downloadZIPEntry(s.ctx, file, savePath)
 		if err != nil {
 			return err
@@ -140,13 +139,13 @@ func downloadZIPEntry(ctx context.Context, zipFile *zip.File, savePath string) e
 	return common.Error(io.Copy(saveFile, reader))
 }
 
-func removeAllInDirectory(directory string) {
-	dirEntries, err := os.ReadDir(directory)
+func removeAllInDirectory(ctx context.Context, directory string) {
+	dirEntries, err := filemanager.ReadDir(ctx, directory)
 	if err != nil {
 		return
 	}
 	for _, dirEntry := range dirEntries {
-		os.RemoveAll(filepath.Join(directory, dirEntry.Name()))
+		filemanager.RemoveAll(ctx, filepath.Join(directory, dirEntry.Name()))
 	}
 }
 
@@ -157,7 +156,7 @@ func zipIsInSingleDirectory(files []*zip.File) bool {
 			continue
 		}
 		pathElements := strings.Split(file.Name, "/")
-		if len(pathElements) == 0 {
+		if len(pathElements) < 2 {
 			return false
 		}
 		if singleDirectory == "" {
@@ -166,5 +165,5 @@ func zipIsInSingleDirectory(files []*zip.File) bool {
 			return false
 		}
 	}
-	return true
+	return singleDirectory != ""
 }

@@ -14,9 +14,10 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/debug"
 	E "github.com/sagernet/sing/common/exceptions"
-	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/ws"
 	"github.com/sagernet/ws/wsutil"
 )
@@ -31,7 +32,13 @@ type WebsocketConn struct {
 }
 
 func NewConn(conn net.Conn, remoteAddr net.Addr, state ws.State) *WebsocketConn {
-	controlHandler := wsutil.ControlFrameHandler(conn, state)
+	defaultControlHandler := wsutil.ControlFrameHandler(conn, state)
+	controlHandler := func(header ws.Header, reader io.Reader) error {
+		if header.Length > ws.MaxControlFramePayloadSize {
+			return ws.ErrProtocolControlPayloadOverflow
+		}
+		return defaultControlHandler(header, reader)
+	}
 	return &WebsocketConn{
 		Conn:  conn,
 		state: state,
@@ -55,7 +62,7 @@ func (c *WebsocketConn) Close() error {
 	if c.state == ws.StateClientSide {
 		frame = ws.MaskFrameInPlace(frame)
 	}
-	ws.WriteFrame(c.Conn, frame)
+	c.Conn.Write(ws.MustCompileFrame(frame))
 	c.Conn.Close()
 	return nil
 }
@@ -77,10 +84,6 @@ func (c *WebsocketConn) Read(b []byte) (n int, err error) {
 			return
 		}
 		if header.OpCode.IsControl() {
-			if header.Length > 128 {
-				err = wsutil.ErrFrameTooLarge
-				return
-			}
 			err = wrapWsError(c.controlHandler(header, c.reader))
 			if err != nil {
 				return
@@ -98,12 +101,7 @@ func (c *WebsocketConn) Read(b []byte) (n int, err error) {
 }
 
 func (c *WebsocketConn) Write(p []byte) (n int, err error) {
-	err = wrapWsError(wsutil.WriteMessage(c.Conn, c.state, ws.OpBinary, p))
-	if err != nil {
-		return
-	}
-	n = len(p)
-	return
+	return bufio.WriteBuffer(c, buf.As(p))
 }
 
 func (c *WebsocketConn) RemoteAddr() net.Addr {
@@ -135,11 +133,11 @@ func (c *WebsocketConn) Upstream() any {
 
 type EarlyWebsocketConn struct {
 	*Client
-	ctx    context.Context
-	conn   atomic.Pointer[WebsocketConn]
-	access sync.Mutex
-	create chan struct{}
-	err    error
+	rawConn net.Conn
+	conn    atomic.Pointer[WebsocketConn]
+	access  sync.Mutex
+	create  chan struct{}
+	err     error
 }
 
 func (c *EarlyWebsocketConn) Read(b []byte) (n int, err error) {
@@ -158,8 +156,6 @@ func (c *EarlyWebsocketConn) writeRequest(content []byte) error {
 	var (
 		earlyData []byte
 		lateData  []byte
-		conn      *WebsocketConn
-		err       error
 	)
 	if len(content) > int(c.maxEarlyData) {
 		earlyData = content[:c.maxEarlyData]
@@ -167,20 +163,18 @@ func (c *EarlyWebsocketConn) writeRequest(content []byte) error {
 	} else {
 		earlyData = content
 	}
+	requestURL := c.requestURL
+	headers := c.headers
 	if len(earlyData) > 0 {
 		earlyDataString := base64.RawURLEncoding.EncodeToString(earlyData)
 		if c.earlyDataHeaderName == "" {
-			requestURL := c.requestURL
 			requestURL.Path += earlyDataString
-			conn, err = c.dialContext(c.ctx, &requestURL, c.headers)
 		} else {
-			headers := c.headers.Clone()
+			headers = headers.Clone()
 			headers.Set(c.earlyDataHeaderName, earlyDataString)
-			conn, err = c.dialContext(c.ctx, &c.requestURL, headers)
 		}
-	} else {
-		conn, err = c.dialContext(c.ctx, &c.requestURL, c.headers)
 	}
+	conn, err := c.upgrade(context.Background(), c.rawConn, &requestURL, headers)
 	if err != nil {
 		return err
 	}
@@ -226,6 +220,7 @@ func (c *EarlyWebsocketConn) WriteBuffer(buffer *buf.Buffer) error {
 	c.access.Lock()
 	defer c.access.Unlock()
 	if c.err != nil {
+		buffer.Release()
 		return c.err
 	}
 	conn = c.conn.Load()
@@ -233,6 +228,7 @@ func (c *EarlyWebsocketConn) WriteBuffer(buffer *buf.Buffer) error {
 		return wrapWsError(conn.WriteBuffer(buffer))
 	}
 	err := c.writeRequest(buffer.Bytes())
+	buffer.Release()
 	c.err = err
 	close(c.create)
 	return err
@@ -240,26 +236,26 @@ func (c *EarlyWebsocketConn) WriteBuffer(buffer *buf.Buffer) error {
 
 func (c *EarlyWebsocketConn) Close() error {
 	conn := c.conn.Load()
-	if conn == nil {
+	if conn != nil {
+		return conn.Close()
+	}
+	c.rawConn.Close()
+	c.access.Lock()
+	defer c.access.Unlock()
+	if c.conn.Load() != nil || c.err != nil {
 		return nil
 	}
-	return conn.Close()
+	c.err = net.ErrClosed
+	close(c.create)
+	return nil
 }
 
 func (c *EarlyWebsocketConn) LocalAddr() net.Addr {
-	conn := c.conn.Load()
-	if conn == nil {
-		return M.Socksaddr{}
-	}
-	return conn.LocalAddr()
+	return c.rawConn.LocalAddr()
 }
 
 func (c *EarlyWebsocketConn) RemoteAddr() net.Addr {
-	conn := c.conn.Load()
-	if conn == nil {
-		return M.Socksaddr{}
-	}
-	return conn.RemoteAddr()
+	return c.rawConn.RemoteAddr()
 }
 
 func (c *EarlyWebsocketConn) SetDeadline(t time.Time) error {
@@ -282,16 +278,25 @@ func (c *EarlyWebsocketConn) Upstream() any {
 	return common.PtrOrNil(c.conn.Load())
 }
 
-func (c *EarlyWebsocketConn) LazyHeadroom() bool {
-	return c.conn.Load() == nil
+func (c *EarlyWebsocketConn) FrontHeadroom() int {
+	if c.conn.Load() != nil {
+		return 0
+	}
+	return ws.MaxHeaderSize + N.CalculateFrontHeadroom(c.rawConn)
+}
+
+func (c *EarlyWebsocketConn) RearHeadroom() int {
+	if c.conn.Load() != nil {
+		return 0
+	}
+	return N.CalculateRearHeadroom(c.rawConn)
 }
 
 func wrapWsError(err error) error {
 	if err == nil {
 		return nil
 	}
-	var closedErr wsutil.ClosedError
-	if errors.As(err, &closedErr) {
+	if closedErr, ok := errors.AsType[wsutil.ClosedError](err); ok {
 		if closedErr.Code == ws.StatusNormalClosure || closedErr.Code == ws.StatusNoStatusRcvd {
 			err = io.EOF
 		}
@@ -305,3 +310,11 @@ func wrapWsError0[T any](value T, err error) (T, error) {
 	}
 	return value, wrapWsError(err)
 }
+
+var (
+	_ N.ExtendedWriter = (*WebsocketConn)(nil)
+	_ N.FrontHeadroom  = (*WebsocketConn)(nil)
+	_ N.ExtendedWriter = (*EarlyWebsocketConn)(nil)
+	_ N.FrontHeadroom  = (*EarlyWebsocketConn)(nil)
+	_ N.RearHeadroom   = (*EarlyWebsocketConn)(nil)
+)

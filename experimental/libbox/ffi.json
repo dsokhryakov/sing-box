@@ -29,6 +29,7 @@
           "with_utls",
           "with_naive_outbound",
           "with_clash_api",
+          "http2legacy",
           "badlinkname",
           "tfogo_checklinkname0",
           "with_tailscale",
@@ -44,7 +45,7 @@
           "ts_omit_synology",
           "ts_omit_bird"
         ],
-        "ldflags": "-X github.com/sagernet/sing-box/constant.Version=${VERSION} -X internal/godebug.defaultGODEBUG=multipathtcp=0 -s -w -buildid= -checklinkname=0",
+        "ldflags": "-X github.com/sagernet/sing-box/constant.Version=${VERSION} -X runtime.godebugDefault=multipathtcp=0,tlssha1=1,tlsunsafeekm=1 -s -w -buildid= -checklinkname=0",
         "trimpath": true
       }
     },
@@ -58,6 +59,7 @@
           "with_wireguard",
           "with_utls",
           "with_clash_api",
+          "http2legacy",
           "badlinkname",
           "tfogo_checklinkname0",
           "with_tailscale",
@@ -73,7 +75,7 @@
           "ts_omit_synology",
           "ts_omit_bird"
         ],
-        "ldflags": "-X github.com/sagernet/sing-box/constant.Version=${VERSION} -X internal/godebug.defaultGODEBUG=multipathtcp=0 -s -w -buildid= -checklinkname=0",
+        "ldflags": "-X github.com/sagernet/sing-box/constant.Version=${VERSION} -X runtime.godebugDefault=multipathtcp=0,tlssha1=1,tlsunsafeekm=1 -s -w -buildid= -checklinkname=0",
         "trimpath": true
       }
     },
@@ -88,6 +90,7 @@
           "with_utls",
           "with_naive_outbound",
           "with_clash_api",
+          "http2legacy",
           "badlinkname",
           "tfogo_checklinkname0",
           "with_dhcp",
@@ -105,7 +108,7 @@
           "ts_omit_synology",
           "ts_omit_bird"
         ],
-        "ldflags": "-X github.com/sagernet/sing-box/constant.Version=${VERSION} -X internal/godebug.defaultGODEBUG=multipathtcp=0 -s -w -buildid= -checklinkname=0",
+        "ldflags": "-X github.com/sagernet/sing-box/constant.Version=${VERSION} -X runtime.godebugDefault=multipathtcp=0,tlssha1=1,tlsunsafeekm=1 -s -w -buildid= -checklinkname=0",
         "trimpath": true
       },
       "overrides": [
@@ -131,6 +134,7 @@
           "with_naive_outbound",
           "with_purego",
           "with_clash_api",
+          "http2legacy",
           "badlinkname",
           "tfogo_checklinkname0",
           "with_tailscale",
@@ -146,7 +150,7 @@
           "ts_omit_synology",
           "ts_omit_bird"
         ],
-        "ldflags": "-X github.com/sagernet/sing-box/constant.Version=${VERSION} -X internal/godebug.defaultGODEBUG=multipathtcp=0 -s -w -buildid= -checklinkname=0",
+        "ldflags": "-X github.com/sagernet/sing-box/constant.Version=${VERSION} -X runtime.godebugDefault=multipathtcp=0,tlssha1=1,tlsunsafeekm=1 -s -w -buildid= -checklinkname=0",
         "trimpath": true
       }
     }

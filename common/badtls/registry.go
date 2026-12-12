@@ -8,10 +8,16 @@ import (
 	"unsafe"
 )
 
+// cmd/compile creates the method symbols of *tls.Conn and of its field types with their
+// package recorded when the type is first used by a declaration; a linkname pull processed
+// afterwards reuses that symbol as a package-indexed reference, which the linker's
+// -checklinkname does not inspect. This declaration must precede the linkname declarations.
+var _ *tls.Conn
+
 type Methods struct {
 	readRecord                 func(c unsafe.Pointer) error
 	handlePostHandshakeMessage func(c unsafe.Pointer) error
-	writeRecordLocked          func(c unsafe.Pointer, typ uint16, data []byte) (int, error)
+	writeRecordLocked          func(c unsafe.Pointer, typ uint8, data []byte) (int, error)
 
 	setErrorLocked   func(hc unsafe.Pointer, err error) error
 	decrypt          func(hc unsafe.Pointer, record []byte) ([]byte, uint8, error)
@@ -47,7 +53,7 @@ func stdTLSReadRecord(c unsafe.Pointer) error
 func stdTLSHandlePostHandshakeMessage(c unsafe.Pointer) error
 
 //go:linkname stdWriteRecordLocked crypto/tls.(*Conn).writeRecordLocked
-func stdWriteRecordLocked(c unsafe.Pointer, typ uint16, data []byte) (int, error)
+func stdWriteRecordLocked(c unsafe.Pointer, typ uint8, data []byte) (int, error)
 
 //go:linkname stdSetErrorLocked crypto/tls.(*halfConn).setErrorLocked
 func stdSetErrorLocked(hc unsafe.Pointer, err error) error

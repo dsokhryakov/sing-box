@@ -14,6 +14,8 @@ const (
 	extensionsHeaderLen     int    = 2
 	extensionHeaderLen      int    = 4
 	sniExtensionHeaderLen   int    = 5
+	dummyCCSRecordLen       int    = 6
+	changeCipherSpecType    uint8  = 20
 	contentType             uint8  = 22
 	handshakeType           uint8  = 1
 	sniExtensionType        uint16 = 0
@@ -23,9 +25,10 @@ const (
 )
 
 type MyServerName struct {
-	Index      int
-	Length     int
-	ServerName string
+	Index                     int
+	Length                    int
+	ServerName                string
+	ExtensionsListLengthIndex int
 }
 
 func IndexTLSServerName(payload []byte) *MyServerName {
@@ -36,11 +39,12 @@ func IndexTLSServerName(payload []byte) *MyServerName {
 	if len(payload) < recordLayerHeaderLen+int(segmentLen) {
 		return nil
 	}
-	serverName := indexTLSServerNameFromHandshake(payload[recordLayerHeaderLen:])
+	serverName := indexTLSServerNameFromHandshake(payload[recordLayerHeaderLen : recordLayerHeaderLen+int(segmentLen)])
 	if serverName == nil {
 		return nil
 	}
 	serverName.Index += recordLayerHeaderLen
+	serverName.ExtensionsListLengthIndex += recordLayerHeaderLen
 	return serverName
 }
 
@@ -82,6 +86,7 @@ func indexTLSServerNameFromHandshake(handshake []byte) *MyServerName {
 		return nil
 	}
 	serverName.Index += currentIndex
+	serverName.ExtensionsListLengthIndex = currentIndex
 	return serverName
 }
 
@@ -130,4 +135,15 @@ func indexTLSServerNameFromExtensions(exs []byte) *MyServerName {
 		currentIndex += 4 + int(exLen)
 	}
 	return nil
+}
+
+func isDummyChangeCipherSpec(payload []byte) bool {
+	if len(payload) < dummyCCSRecordLen || payload[0] != changeCipherSpecType {
+		return false
+	}
+	tlsVersion := binary.BigEndian.Uint16(payload[1:3])
+	if tlsVersion&tlsVersionBitmask != 0x0300 && tlsVersion != tls13 {
+		return false
+	}
+	return payload[3] == 0x00 && payload[4] == 0x01 && payload[5] == 0x01
 }
