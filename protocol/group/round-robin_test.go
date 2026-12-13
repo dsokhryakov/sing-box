@@ -92,6 +92,28 @@ func TestRoundRobinPureRotationStartsAtFirst(t *testing.T) {
 	}
 }
 
+func TestRoundRobinSelectedRotatesOutbound(t *testing.T) {
+	first := newRoundRobinTestOutbound("vless1-out")
+	second := newRoundRobinTestOutbound("vless2-out")
+	third := newRoundRobinTestOutbound("vless3-out")
+	manager := &roundRobinTestOutboundManager{
+		outbounds: map[string]adapter.Outbound{
+			"vless1-out": first,
+			"vless2-out": second,
+			"vless3-out": third,
+		},
+	}
+	roundRobin := newRoundRobinForTest(manager, "vless1-out", "vless2-out", "vless3-out")
+
+	expected := []adapter.Outbound{first, second, third, first}
+	for i, want := range expected {
+		got := roundRobin.Selected(N.NetworkTCP)
+		if got != want {
+			t.Fatalf("selection %d: got %q, want %q", i, got.Tag(), want.Tag())
+		}
+	}
+}
+
 func TestRoundRobinResolveBeforeStart(t *testing.T) {
 	first := newRoundRobinTestOutbound("first")
 	manager := &roundRobinTestOutboundManager{

@@ -298,7 +298,10 @@ func (s *RoundRobin) NewPacketConnection(ctx context.Context, conn N.PacketConn,
 func (s *RoundRobin) Network() []string { return []string{N.NetworkTCP, N.NetworkUDP} }
 func (s *RoundRobin) All() []string     { return s.tags }
 func (s *RoundRobin) Selected(network string) adapter.Outbound {
-	return s.selected.Load()
+	if len(s.tags) == 0 {
+		return nil
+	}
+	return s.getOutboundAntiDPI()
 }
 func (s *RoundRobin) AttachConnection(closer io.Closer) func() {
 	return s.interruptGroup.Add(closer, true)
