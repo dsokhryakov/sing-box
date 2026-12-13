@@ -2,6 +2,7 @@ package group
 
 import (
 	"context"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -14,7 +15,6 @@ import (
 	"github.com/sagernet/sing-box/common/interrupt"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
-	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -28,9 +28,9 @@ func RegisterRoundRobin(registry *outbound.Registry) {
 }
 
 var (
-	_ adapter.OutboundGroup             = (*RoundRobin)(nil)
-	_ adapter.ConnectionHandlerEx       = (*RoundRobin)(nil)
-	_ adapter.PacketConnectionHandlerEx = (*RoundRobin)(nil)
+	_ adapter.OutboundGroup            = (*RoundRobin)(nil)
+	_ adapter.ConnectionHandler        = (*RoundRobin)(nil)
+	_ adapter.PacketConnectionHandler  = (*RoundRobin)(nil)
 )
 
 type RoundRobin struct {
@@ -42,10 +42,11 @@ type RoundRobin struct {
 	tags                         []string
 	defaultTag                   string
 	outbounds                    map[string]adapter.Outbound
+	outboundsMu                  sync.RWMutex
 	selected                     common.TypedValue[adapter.Outbound]
 	interruptGroup               *interrupt.Group
 	interruptExternalConnections bool
-	connectionIndex              uint64
+	connectionIndex              atomic.Uint64
 	isSticky                     bool
 
 	// Sliding window tracking for Anti-DPI logic
@@ -57,6 +58,15 @@ type RoundRobin struct {
 func NewRoundRobin(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.SelectorOutboundOptions) (adapter.Outbound, error) {
 	stickyMode := false
 	defaultCritDelay := 450 * time.Millisecond
+
+	outboundManager := service.FromContext[adapter.OutboundManager](ctx)
+	if outboundManager == nil {
+		return nil, E.New("round-robin: outbound manager not found in context")
+	}
+	connectionManager := service.FromContext[adapter.ConnectionManager](ctx)
+	if connectionManager == nil {
+		return nil, E.New("round-robin: connection manager not found in context")
+	}
 
 	// Parse custom configuration payload embedded inside standard Default string (e.g. "sticky:400")
 	if options.Default != "" {
@@ -80,15 +90,14 @@ func NewRoundRobin(ctx context.Context, router adapter.Router, logger log.Contex
 	outbound := &RoundRobin{
 		Adapter:                      outbound.NewAdapter("round-robin", tag, nil, options.Outbounds),
 		ctx:                          ctx,
-		outbound:                     service.FromContext[adapter.OutboundManager](ctx),
-		connection:                   service.FromContext[adapter.ConnectionManager](ctx),
+		outbound:                     outboundManager,
+		connection:                   connectionManager,
 		logger:                       logger,
 		tags:                         options.Outbounds,
 		defaultTag:                   options.Default,
 		outbounds:                    make(map[string]adapter.Outbound),
 		interruptGroup:               interrupt.NewGroup(),
 		interruptExternalConnections: options.InterruptExistConnections,
-		connectionIndex:              0,
 		isSticky:                     stickyMode,
 		handshakeHistory:             make(map[string][]time.Time),
 		critDelay:                    defaultCritDelay,
@@ -99,10 +108,32 @@ func NewRoundRobin(ctx context.Context, router adapter.Router, logger log.Contex
 	return outbound, nil
 }
 
+// resolve returns a ready outbound for tag. It may be called before Start.
+func (s *RoundRobin) resolve(tag string) adapter.Outbound {
+	s.outboundsMu.RLock()
+	resolved := s.outbounds[tag]
+	s.outboundsMu.RUnlock()
+	if resolved != nil {
+		return resolved
+	}
+	resolved, loaded := s.outbound.Outbound(tag)
+	if !loaded || resolved == nil {
+		return nil
+	}
+	s.outboundsMu.Lock()
+	if s.outbounds[tag] == nil {
+		s.outbounds[tag] = resolved
+	} else {
+		resolved = s.outbounds[tag]
+	}
+	s.outboundsMu.Unlock()
+	return resolved
+}
+
 func (s *RoundRobin) getOutboundAntiDPI() adapter.Outbound {
 	if !s.isSticky {
-		currentIdx := atomic.AddUint64(&s.connectionIndex, 1) % uint64(len(s.tags))
-		return s.outbounds[s.tags[currentIdx]]
+		currentIdx := s.connectionIndex.Add(1) % uint64(len(s.tags))
+		return s.resolve(s.tags[currentIdx])
 	}
 
 	s.mutex.Lock()
@@ -114,7 +145,7 @@ func (s *RoundRobin) getOutboundAntiDPI() adapter.Outbound {
 
 	// Iterate through all outbounds to find a safe candidate
 	for i := uint64(0); i < numTags; i++ {
-		idx := (atomic.LoadUint64(&s.connectionIndex) + i) % numTags
+		idx := (s.connectionIndex.Load() + i) % numTags
 		candidateTag := s.tags[idx]
 
 		// 1. Evict stale logs older than 60 seconds for this tag
@@ -148,14 +179,18 @@ func (s *RoundRobin) getOutboundAntiDPI() adapter.Outbound {
 		}
 
 		// Tag is safe to use. Update timeline and rotate index
+		resolved := s.resolve(candidateTag)
+		if resolved == nil {
+			continue
+		}
 		validHistory = append(validHistory, now)
 		s.handshakeHistory[candidateTag] = validHistory
-		atomic.StoreUint64(&s.connectionIndex, (idx+1)%numTags)
+		s.connectionIndex.Store((idx + 1) % numTags)
 
-		return s.outbounds[candidateTag]
+		return resolved
 	}
 
-	// Fallback Strategy: All tags are saturated. 
+	// Fallback Strategy: All tags are saturated.
 	// Find the least recently used (coldest) tag to maintain high throughput.
 	var fallbackTag string
 	var oldestTime time.Time
@@ -180,72 +215,123 @@ func (s *RoundRobin) getOutboundAntiDPI() adapter.Outbound {
 	}
 
 	s.logger.Info("[ANTI-DPI-WARN] Outbound pool saturated under heavy load. Forcing oldest tag: " + fallbackTag + " (Consider adding more SNIs to config.json)")
-	
+
 	s.handshakeHistory[fallbackTag] = append(s.handshakeHistory[fallbackTag], now)
-	return s.outbounds[fallbackTag]
+	return s.resolve(fallbackTag)
 }
 
 func (s *RoundRobin) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	targetOutbound := s.getOutboundAntiDPI()
+	if targetOutbound == nil {
+		return nil, E.New("round-robin: no ready outbound for ", destination)
+	}
 	conn, err := targetOutbound.DialContext(ctx, network, destination)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	return s.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
 }
 
 func (s *RoundRobin) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	targetOutbound := s.getOutboundAntiDPI()
+	if targetOutbound == nil {
+		return nil, E.New("round-robin: no ready outbound for ", destination)
+	}
 	conn, err := targetOutbound.ListenPacket(ctx, destination)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	return s.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
 }
 
-func (s *RoundRobin) NewConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	ctx = interrupt.ContextWithIsExternalConnection(ctx)
+func (s *RoundRobin) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	ctx = interrupt.ContextWithIsExternalConnection(ctx, interrupt.IsExternalConnectionFromContext(ctx))
 	selected := s.getOutboundAntiDPI()
-	if outboundHandler, isHandler := selected.(adapter.ConnectionHandlerEx); isHandler {
-		outboundHandler.NewConnectionEx(ctx, conn, metadata, onClose)
+	if selected == nil {
+		err := E.New("round-robin: no ready outbound")
+		conn.Close()
+		if onClose != nil {
+			onClose(err)
+		}
+		return
+	}
+	if outboundHandler, isHandler := selected.(adapter.ConnectionHandler); isHandler {
+		outboundHandler.NewConnection(ctx, conn, metadata, onClose)
 	} else {
 		s.connection.NewConnection(ctx, selected, conn, metadata, onClose)
 	}
 }
 
-func (s *RoundRobin) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	ctx = interrupt.ContextWithIsExternalConnection(ctx)
+func (s *RoundRobin) NewPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	ctx = interrupt.ContextWithIsExternalConnection(ctx, interrupt.IsExternalConnectionFromContext(ctx))
 	selected := s.getOutboundAntiDPI()
-	if outboundHandler, isHandler := selected.(adapter.PacketConnectionHandlerEx); isHandler {
-		outboundHandler.NewPacketConnectionEx(ctx, conn, metadata, onClose)
+	if selected == nil {
+		err := E.New("round-robin: no ready outbound")
+		conn.Close()
+		if onClose != nil {
+			onClose(err)
+		}
+		return
+	}
+	if outboundHandler, isHandler := selected.(adapter.PacketConnectionHandler); isHandler {
+		outboundHandler.NewPacketConnection(ctx, conn, metadata, onClose)
 	} else {
 		s.connection.NewPacketConnection(ctx, selected, conn, metadata, onClose)
 	}
 }
 
-func (s *RoundRobin) NewDirectRouteConnection(metadata adapter.InboundContext, routeContext tun.DirectRouteContext, timeout time.Duration) (tun.DirectRouteDestination, error) {
-	selected := s.getOutboundAntiDPI()
-	if !common.Contains(selected.Network(), metadata.Network) {
-		return nil, E.New(metadata.Network, " is not supported by outbound: ", selected.Tag())
-	}
-	return selected.(adapter.DirectRouteOutbound).NewDirectRouteConnection(metadata, routeContext, timeout)
-}
-
 func (s *RoundRobin) Network() []string { return []string{N.NetworkTCP, N.NetworkUDP} }
 func (s *RoundRobin) All() []string     { return s.tags }
+func (s *RoundRobin) Selected(network string) adapter.Outbound {
+	return s.selected.Load()
+}
+func (s *RoundRobin) AttachConnection(closer io.Closer) func() {
+	return s.interruptGroup.Add(closer, true)
+}
 func (s *RoundRobin) Now() string {
-	idx := atomic.LoadUint64(&s.connectionIndex) % uint64(len(s.tags))
+	if len(s.tags) == 0 {
+		return ""
+	}
+	idx := s.connectionIndex.Load() % uint64(len(s.tags))
 	return s.tags[idx]
 }
-func (s *RoundRobin) Start() error {
+func (s *RoundRobin) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if stage != adapter.StartStateStart {
+		return nil
+	}
+	loadedOutbounds := make(map[string]adapter.Outbound, len(s.tags))
 	for i, tag := range s.tags {
 		detour, loaded := s.outbound.Outbound(tag)
-		if !loaded { return E.New("outbound ", i, " not found: ", tag) }
+		if !loaded {
+			return E.New("outbound ", i, " not found: ", tag)
+		}
+		if detour == nil {
+			return E.New("outbound ", i, " is nil: ", tag)
+		}
+		loadedOutbounds[tag] = detour
+	}
+	s.outboundsMu.Lock()
+	for tag, detour := range loadedOutbounds {
 		s.outbounds[tag] = detour
 	}
-	s.selected.Store(s.outbounds[s.tags[0]])
+	first := s.outbounds[s.tags[0]]
+	s.outboundsMu.Unlock()
+	s.selected.Store(first)
 	return nil
 }
 func (s *RoundRobin) SelectOutbound(tag string) bool {
+	s.outboundsMu.RLock()
 	detour, loaded := s.outbounds[tag]
-	if !loaded { return false }
-	if s.selected.Swap(detour) == detour { return true }
+	s.outboundsMu.RUnlock()
+	if !loaded || detour == nil {
+		detour = s.resolve(tag)
+	}
+	if detour == nil {
+		return false
+	}
+	if s.selected.Swap(detour) == detour {
+		return true
+	}
 	s.interruptGroup.Interrupt(s.interruptExternalConnections)
 	return true
 }
