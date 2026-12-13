@@ -28,9 +28,9 @@ func RegisterRoundRobin(registry *outbound.Registry) {
 }
 
 var (
-	_ adapter.OutboundGroup            = (*RoundRobin)(nil)
-	_ adapter.ConnectionHandler        = (*RoundRobin)(nil)
-	_ adapter.PacketConnectionHandler  = (*RoundRobin)(nil)
+	_ adapter.OutboundGroup           = (*RoundRobin)(nil)
+	_ adapter.ConnectionHandler       = (*RoundRobin)(nil)
+	_ adapter.PacketConnectionHandler = (*RoundRobin)(nil)
 )
 
 type RoundRobin struct {
@@ -132,8 +132,18 @@ func (s *RoundRobin) resolve(tag string) adapter.Outbound {
 
 func (s *RoundRobin) getOutboundAntiDPI() adapter.Outbound {
 	if !s.isSticky {
-		currentIdx := s.connectionIndex.Add(1) % uint64(len(s.tags))
-		return s.resolve(s.tags[currentIdx])
+		idx := s.connectionIndex.Load()
+		for {
+			if s.connectionIndex.CompareAndSwap(idx, (idx+1)%uint64(len(s.tags))) {
+				break
+			}
+			idx = s.connectionIndex.Load()
+		}
+		resolved := s.resolve(s.tags[idx])
+		if resolved != nil {
+			s.selected.Store(resolved)
+		}
+		return resolved
 	}
 
 	s.mutex.Lock()
@@ -186,6 +196,7 @@ func (s *RoundRobin) getOutboundAntiDPI() adapter.Outbound {
 		validHistory = append(validHistory, now)
 		s.handshakeHistory[candidateTag] = validHistory
 		s.connectionIndex.Store((idx + 1) % numTags)
+		s.selected.Store(resolved)
 
 		return resolved
 	}
@@ -217,7 +228,11 @@ func (s *RoundRobin) getOutboundAntiDPI() adapter.Outbound {
 	s.logger.Info("[ANTI-DPI-WARN] Outbound pool saturated under heavy load. Forcing oldest tag: " + fallbackTag + " (Consider adding more SNIs to config.json)")
 
 	s.handshakeHistory[fallbackTag] = append(s.handshakeHistory[fallbackTag], now)
-	return s.resolve(fallbackTag)
+	resolved := s.resolve(fallbackTag)
+	if resolved != nil {
+		s.selected.Store(resolved)
+	}
+	return resolved
 }
 
 func (s *RoundRobin) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
